@@ -1,0 +1,15 @@
+{
+  "name": "agricom-institucional",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Aplicação web institucional e painel administrativo para Agricom Produtos Agrícolas LTDA",
+  "scripts": {
+    "install:all": "npm --prefix backend install && npm --prefix frontend install",
+    "dev": "node scripts/dev.mjs",
+    "dev:backend": "npm --prefix backend run dev",
+    "dev:frontend": "npm --prefix frontend run dev",
+    "build": "npm --prefix backend run build && npm --prefix frontend run build",
+    "start": "npm --prefix backend run start",
+    "backup": "node scripts/backup.mjs"
+  }
+}
