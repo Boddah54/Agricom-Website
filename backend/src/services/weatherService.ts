@@ -1,4 +1,4 @@
-import { db, toPlainRow } from '../db/database.js';
+import { execute, query, queryOne } from '../db/database.js';
 
 export type WeatherGroupId = 'irece' | 'vale_sf';
 
@@ -443,7 +443,7 @@ function mapRawToCityWeather(config: CityConfig, raw: OpenMeteoRawItem, fetchedA
     et0: 0,
   };
 
-  const payload: RegionWeatherData = {
+  return {
     region: config.region,
     group: config.group,
     groupName: config.groupName,
@@ -482,26 +482,33 @@ function mapRawToCityWeather(config: CityConfig, raw: OpenMeteoRawItem, fetchedA
     }),
     daily,
   };
+}
 
-  db.prepare(`
-    INSERT INTO weather_cache (region, location_name, latitude, longitude, payload_json, source, fetched_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(region) DO UPDATE SET
-      location_name = excluded.location_name,
-      payload_json = excluded.payload_json,
-      source = excluded.source,
-      fetched_at = excluded.fetched_at
-  `).run(
-    config.region,
-    payload.locationName,
-    config.latitude,
-    config.longitude,
-    JSON.stringify(payload),
-    'Open-Meteo API',
-    fetchedAt
+async function persistWeatherBatch(items: RegionWeatherData[]): Promise<void> {
+  await Promise.all(
+    items.map((payload) =>
+      execute(
+        `INSERT INTO weather_cache (region, location_name, latitude, longitude, payload_json, source, fetched_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (region) DO UPDATE SET
+           location_name = EXCLUDED.location_name,
+           latitude = EXCLUDED.latitude,
+           longitude = EXCLUDED.longitude,
+           payload_json = EXCLUDED.payload_json,
+           source = EXCLUDED.source,
+           fetched_at = EXCLUDED.fetched_at`,
+        [
+          payload.region,
+          payload.locationName,
+          payload.latitude,
+          payload.longitude,
+          JSON.stringify(payload),
+          'Open-Meteo API',
+          payload.fetchedAt,
+        ]
+      )
+    )
   );
-
-  return payload;
 }
 
 async function fetchOpenMeteoBatch(cities: CityConfig[]): Promise<RegionWeatherData[]> {
@@ -626,10 +633,15 @@ export async function getWeatherForAllRegions(forceRefresh = false): Promise<{
   const byCity: Record<string, RegionWeatherData> = {};
   const staleOrMissing: CityConfig[] = [];
 
+  const cachedRows = await query<{
+    region: string;
+    payload_json: string;
+    fetched_at: string;
+  }>('SELECT region, payload_json, fetched_at FROM weather_cache');
+  const cachedByRegion = new Map(cachedRows.map((r) => [r.region, r]));
+
   for (const city of CITIES) {
-    const cachedRow = toPlainRow<{ payload_json: string; fetched_at: string }>(
-      db.prepare('SELECT payload_json, fetched_at FROM weather_cache WHERE region = ?').get(city.region)
-    );
+    const cachedRow = cachedByRegion.get(city.region);
 
     const parsedCached = cachedRow
       ? (JSON.parse(cachedRow.payload_json) as RegionWeatherData)
@@ -662,6 +674,7 @@ export async function getWeatherForAllRegions(forceRefresh = false): Promise<{
     for (const batch of batches) {
       try {
         const fetched = await fetchOpenMeteoBatch(batch);
+        await persistWeatherBatch(fetched);
         for (const item of fetched) {
           byCity[item.region] = item;
         }
@@ -669,9 +682,7 @@ export async function getWeatherForAllRegions(forceRefresh = false): Promise<{
       } catch (err) {
         lastError = err instanceof Error ? err.message : 'Falha ao consultar Open-Meteo';
         for (const city of batch) {
-          const cachedRow = toPlainRow<{ payload_json: string }>(
-            db.prepare('SELECT payload_json FROM weather_cache WHERE region = ?').get(city.region)
-          );
+          const cachedRow = cachedByRegion.get(city.region);
           if (cachedRow) {
             const parsed = JSON.parse(cachedRow.payload_json) as RegionWeatherData;
             parsed.group = city.group;
@@ -696,17 +707,18 @@ export async function getWeatherForAllRegions(forceRefresh = false): Promise<{
   const lastUpdated = timestamps[timestamps.length - 1] || new Date().toISOString();
 
   if (forceRefresh) {
-    db.prepare(
-      'INSERT INTO sync_logs (module, status, source, message, updated_count, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-    ).run(
-      'weather',
-      lastError ? 'fallback' : 'success',
-      'Open-Meteo API',
-      lastError
-        ? `Falha parcial ao atualizar Open-Meteo: ${lastError}`
-        : `Climatologia atualizada via Open-Meteo para todas as ${orderedCities.length} cidades (14 de Irecê + 12 do Vale do São Francisco).`,
-      lastError ? 0 : orderedCities.length,
-      new Date().toISOString()
+    await execute(
+      'INSERT INTO sync_logs (module, status, source, message, updated_count, created_at) VALUES ($1, $2, $3, $4, $5, $6)',
+      [
+        'weather',
+        lastError ? 'fallback' : 'success',
+        'Open-Meteo API',
+        lastError
+          ? `Falha parcial ao atualizar Open-Meteo: ${lastError}`
+          : `Climatologia atualizada via Open-Meteo para todas as ${orderedCities.length} cidades (14 de Irecê + 12 do Vale do São Francisco).`,
+        lastError ? 0 : orderedCities.length,
+        new Date().toISOString(),
+      ]
     );
   }
 
@@ -728,9 +740,9 @@ export async function getWeatherForAllRegions(forceRefresh = false): Promise<{
   };
 }
 
-export function getWeatherLastUpdated(): string | null {
-  const row = toPlainRow<{ latest: string | null }>(
-    db.prepare('SELECT MAX(fetched_at) AS latest FROM weather_cache').get()
+export async function getWeatherLastUpdated(): Promise<string | null> {
+  const row = await queryOne<{ latest: string | null }>(
+    'SELECT MAX(fetched_at) AS latest FROM weather_cache'
   );
   return row?.latest || null;
 }

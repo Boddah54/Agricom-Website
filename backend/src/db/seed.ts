@@ -1,5 +1,5 @@
 import bcrypt from 'bcryptjs';
-import { db } from './database.js';
+import { execute, queryOne, withTransaction } from './database.js';
 
 interface InitialSupplier {
   name: string;
@@ -795,11 +795,13 @@ const BASE_CROPS_20: BaseCropSpec[] = [
   { cropSlug: 'goiaba', cropName: 'Goiaba', unit: 'Caixa 20 kg', minPrice: 70, avgPrice: 85, maxPrice: 100, notes: 'Goiaba vermelha de mesa.' },
 ];
 
-export function seedDatabase(): void {
+export async function seedDatabase(): Promise<void> {
   const now = new Date().toISOString();
 
   // 1. Admin inicial (somente se não houver usuário cadastrado)
-  const adminCountRow = db.prepare('SELECT COUNT(*) AS count FROM admin_users').get();
+  const adminCountRow = await queryOne<{ count: string | number }>(
+    'SELECT COUNT(*) AS count FROM admin_users'
+  );
   const adminCount = Number(adminCountRow?.count ?? 0);
 
   if (adminCount === 0) {
@@ -811,131 +813,157 @@ export function seedDatabase(): void {
     if (!passwordHash) {
       if (!envPassword) {
         throw new Error(
-          'Defina ADMIN_PASSWORD ou ADMIN_PASSWORD_HASH no arquivo .env do backend antes do primeiro boot.'
+          'Defina ADMIN_PASSWORD ou ADMIN_PASSWORD_HASH nas variáveis de ambiente antes do primeiro boot.'
         );
       }
       passwordHash = bcrypt.hashSync(envPassword, 12);
     }
 
-    db.prepare(
-      'INSERT INTO admin_users (username, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?)'
-    ).run(username, passwordHash, now, now);
+    await execute(
+      'INSERT INTO admin_users (username, password_hash, created_at, updated_at) VALUES ($1, $2, $3, $4) ON CONFLICT (username) DO NOTHING',
+      [username, passwordHash, now, now]
+    );
   }
 
   // 2. Configurações comerciais padrão
-  const insertSetting = db.prepare(
-    'INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)'
-  );
   for (const [key, value] of Object.entries(INITIAL_SETTINGS)) {
-    insertSetting.run(key, value, now);
+    await execute(
+      'INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3) ON CONFLICT (key) DO NOTHING',
+      [key, value, now]
+    );
   }
 
   // 3. Fornecedores iniciais (15 marcas)
-  const supplierCountRow = db.prepare('SELECT COUNT(*) AS count FROM suppliers').get();
+  const supplierCountRow = await queryOne<{ count: string | number }>(
+    'SELECT COUNT(*) AS count FROM suppliers'
+  );
   if (Number(supplierCountRow?.count ?? 0) === 0) {
-    const insertSupplier = db.prepare(`
-      INSERT INTO suppliers (
-        name, category, description, website_url, logo_url, accent_color, display_order, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?)
-    `);
-
-    INITIAL_SUPPLIERS.forEach((supplier, index) => {
-      insertSupplier.run(
-        supplier.name,
-        supplier.category,
-        supplier.description,
-        supplier.websiteUrl,
-        supplier.accentColor,
-        index + 1,
-        now,
-        now
-      );
+    await withTransaction(async (client) => {
+      for (let index = 0; index < INITIAL_SUPPLIERS.length; index += 1) {
+        const supplier = INITIAL_SUPPLIERS[index];
+        await client.query(
+          `INSERT INTO suppliers (
+            name, category, description, website_url, logo_url, accent_color, display_order, created_at, updated_at
+          ) VALUES ($1, $2, $3, $4, '', $5, $6, $7, $8)`,
+          [
+            supplier.name,
+            supplier.category,
+            supplier.description,
+            supplier.websiteUrl,
+            supplier.accentColor,
+            index + 1,
+            now,
+            now,
+          ]
+        );
+      }
     });
   }
 
   // 4. Regiões de Cotações (6 praças) e Cotações iniciais (20 culturas x 6 praças = 120)
-  const insertRegion = db.prepare(`
-    INSERT OR IGNORE INTO quote_regions (
-      slug, name, short_name, state, source_label, source_url, fallback_url,
-      parser_type, fallback_parser_type, auto_sync_enabled, is_active, display_order, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?)
-  `);
+  const regionsCountRow = await queryOne<{ count: string | number }>(
+    'SELECT COUNT(*) AS count FROM quote_regions'
+  );
+  const quotesCountRow = await queryOne<{ count: string | number }>(
+    'SELECT COUNT(*) AS count FROM market_quotes'
+  );
 
-  for (const r of INITIAL_QUOTE_REGIONS) {
-    insertRegion.run(
-      r.slug,
-      r.name,
-      r.shortName,
-      r.state,
-      r.sourceLabel,
-      r.sourceUrl,
-      r.fallbackUrl,
-      r.parserType,
-      r.fallbackParserType,
-      r.displayOrder,
-      now
-    );
-  }
+  if (
+    Number(regionsCountRow?.count ?? 0) < INITIAL_QUOTE_REGIONS.length ||
+    Number(quotesCountRow?.count ?? 0) < INITIAL_QUOTE_REGIONS.length * BASE_CROPS_20.length
+  ) {
+    await withTransaction(async (client) => {
+      for (const r of INITIAL_QUOTE_REGIONS) {
+        await client.query(
+          `INSERT INTO quote_regions (
+            slug, name, short_name, state, source_label, source_url, fallback_url,
+            parser_type, fallback_parser_type, auto_sync_enabled, is_active, display_order, updated_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1, 1, $10, $11)
+          ON CONFLICT (slug) DO NOTHING`,
+          [
+            r.slug,
+            r.name,
+            r.shortName,
+            r.state,
+            r.sourceLabel,
+            r.sourceUrl,
+            r.fallbackUrl,
+            r.parserType,
+            r.fallbackParserType,
+            r.displayOrder,
+            now,
+          ]
+        );
+      }
 
-  const insertQuote = db.prepare(`
-    INSERT OR IGNORE INTO market_quotes (
-      region, crop_slug, crop_name, unit, min_price, avg_price, max_price, variation_pct, trend, source, notes, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
+      for (const q of INITIAL_QUOTES) {
+        const regionMeta = INITIAL_QUOTE_REGIONS.find((r) => r.slug === q.region);
+        await client.query(
+          `INSERT INTO market_quotes (
+            region, crop_slug, crop_name, unit, min_price, avg_price, max_price, variation_pct, trend, source, notes, updated_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+          ON CONFLICT (region, crop_slug) DO NOTHING`,
+          [
+            q.region,
+            q.cropSlug,
+            q.cropName,
+            q.unit,
+            q.minPrice,
+            q.avgPrice,
+            q.maxPrice,
+            q.variationPct,
+            q.trend,
+            regionMeta?.sourceLabel || 'Referência Regional (editável no Admin)',
+            q.notes,
+            now,
+          ]
+        );
+      }
 
-  for (const q of INITIAL_QUOTES) {
-    const regionMeta = INITIAL_QUOTE_REGIONS.find((r) => r.slug === q.region);
-    insertQuote.run(
-      q.region,
-      q.cropSlug,
-      q.cropName,
-      q.unit,
-      q.minPrice,
-      q.avgPrice,
-      q.maxPrice,
-      q.variationPct,
-      q.trend,
-      regionMeta?.sourceLabel || 'Referência Regional (editável no Admin)',
-      q.notes,
-      now
-    );
-  }
-
-  for (const r of INITIAL_QUOTE_REGIONS) {
-    for (const crop of BASE_CROPS_20) {
-      insertQuote.run(
-        r.slug,
-        crop.cropSlug,
-        crop.cropName,
-        crop.unit,
-        crop.minPrice,
-        crop.avgPrice,
-        crop.maxPrice,
-        0,
-        'stable',
-        r.sourceLabel,
-        crop.notes,
-        now
-      );
-    }
+      for (const r of INITIAL_QUOTE_REGIONS) {
+        for (const crop of BASE_CROPS_20) {
+          await client.query(
+            `INSERT INTO market_quotes (
+              region, crop_slug, crop_name, unit, min_price, avg_price, max_price, variation_pct, trend, source, notes, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 'stable', $8, $9, $10)
+            ON CONFLICT (region, crop_slug) DO NOTHING`,
+            [
+              r.slug,
+              crop.cropSlug,
+              crop.cropName,
+              crop.unit,
+              crop.minPrice,
+              crop.avgPrice,
+              crop.maxPrice,
+              r.sourceLabel,
+              crop.notes,
+              now,
+            ]
+          );
+        }
+      }
+    });
   }
 
   // 5. Anúncio popup inicial
-  const popupsCountRow = db.prepare('SELECT COUNT(*) AS count FROM popup_announcements').get();
+  const popupsCountRow = await queryOne<{ count: string | number }>(
+    'SELECT COUNT(*) AS count FROM popup_announcements'
+  );
   if (Number(popupsCountRow?.count ?? 0) === 0) {
-    db.prepare(`
-      INSERT INTO popup_announcements (
+    await execute(
+      `INSERT INTO popup_announcements (
         title, description, badge_text, image_url, cta_label, cta_type, cta_target, is_active, priority, created_at, updated_at
-      ) VALUES (?, ?, ?, '', ?, ?, ?, 1, 1, ?, ?)
-    `).run(
-      'Planeje sua próxima safra com a equipe técnica da Agricom',
-      'Sementes híbridas, nutrição para fertirrigação, biológicos e irrigação de precisão com atendimento em Irecê - BA e Petrolina - PE.',
-      'Safra & Tecnologia',
-      'Solicitar Cotação no WhatsApp',
-      'whatsapp',
-      'Olá! Gostaria de solicitar uma cotação de insumos para a minha próxima safra.',
-      now,
-      now
+      ) VALUES ($1, $2, $3, '', $4, $5, $6, 1, 1, $7, $8)`,
+      [
+        'Planeje sua próxima safra com a equipe técnica da Agricom',
+        'Sementes híbridas, nutrição para fertirrigação, biológicos e irrigação de precisão com atendimento em Irecê - BA e Petrolina - PE.',
+        'Safra & Tecnologia',
+        'Solicitar Cotação no WhatsApp',
+        'whatsapp',
+        'Olá! Gostaria de solicitar uma cotação de insumos para a minha próxima safra.',
+        now,
+        now,
+      ]
     );
   }
 }

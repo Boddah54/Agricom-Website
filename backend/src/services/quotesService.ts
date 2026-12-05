@@ -1,4 +1,4 @@
-import { db, toPlainRow, toPlainRows } from '../db/database.js';
+import { execute, query, queryOne, withTransaction } from '../db/database.js';
 
 export type QuoteParserType =
   | 'ceasajuazeiro'
@@ -87,27 +87,23 @@ export interface RegionSyncSummary {
   message: string;
 }
 
-export function listQuoteRegions(onlyActive = false): QuoteRegionConfig[] {
+export async function listQuoteRegions(onlyActive = false): Promise<QuoteRegionConfig[]> {
   const sql = onlyActive
     ? 'SELECT * FROM quote_regions WHERE is_active = 1 ORDER BY display_order ASC, slug ASC'
     : 'SELECT * FROM quote_regions ORDER BY display_order ASC, slug ASC';
-  return toPlainRows<QuoteRegionConfig>(db.prepare(sql).all());
+  return query<QuoteRegionConfig>(sql);
 }
 
-export function listMarketQuotes(onlyActiveRegions = false) {
-  const regions = listQuoteRegions(onlyActiveRegions);
+export async function listMarketQuotes(onlyActiveRegions = false) {
+  const regions = await listQuoteRegions(onlyActiveRegions);
   const activeSet = new Set(regions.map((r) => r.slug));
 
-  const allRaw = toPlainRows<MarketQuote>(
-    db
-      .prepare(
-        `SELECT q.id, q.region, q.crop_slug, q.crop_name, q.unit, q.min_price, q.avg_price, q.max_price,
-                q.variation_pct, q.trend, q.source, q.notes, q.updated_at
-         FROM market_quotes q
-         LEFT JOIN quote_regions r ON r.slug = q.region
-         ORDER BY COALESCE(r.display_order, 99) ASC, q.id ASC`
-      )
-      .all()
+  const allRaw = await query<MarketQuote>(
+    `SELECT q.id, q.region, q.crop_slug, q.crop_name, q.unit, q.min_price, q.avg_price, q.max_price,
+            q.variation_pct, q.trend, q.source, q.notes, q.updated_at
+     FROM market_quotes q
+     LEFT JOIN quote_regions r ON r.slug = q.region
+     ORDER BY COALESCE(r.display_order, 99) ASC, q.id ASC`
   );
 
   const all = onlyActiveRegions ? allRaw.filter((q) => activeSet.has(q.region)) : allRaw;
@@ -122,8 +118,8 @@ export function listMarketQuotes(onlyActiveRegions = false) {
     byRegion[q.region].push(q);
   }
 
-  const latestRow = toPlainRow<{ latest: string | null }>(
-    db.prepare('SELECT MAX(updated_at) AS latest FROM market_quotes').get()
+  const latestRow = await queryOne<{ latest: string | null }>(
+    'SELECT MAX(updated_at) AS latest FROM market_quotes'
   );
 
   return {
@@ -998,7 +994,7 @@ export async function syncMarketQuotesFromSources(targetRegionSlug?: string): Pr
   message: string;
   resultsByRegion: RegionSyncSummary[];
 }> {
-  const allRegions = listQuoteRegions(false);
+  const allRegions = await listQuoteRegions(false);
   const regionsToProcess = targetRegionSlug
     ? allRegions.filter((r) => r.slug === targetRegionSlug)
     : allRegions.filter((r) => r.is_active === 1 && r.auto_sync_enabled === 1);
@@ -1010,18 +1006,6 @@ export async function syncMarketQuotesFromSources(targetRegionSlug?: string): Pr
   const htmlCache = new Map<string, string>();
   const now = new Date().toISOString();
   const resultsByRegion: RegionSyncSummary[] = [];
-
-  const updateQuoteStmt = db.prepare(`
-    UPDATE market_quotes
-    SET unit = ?, min_price = ?, avg_price = ?, max_price = ?, variation_pct = ?, trend = ?, source = ?, notes = ?, updated_at = ?
-    WHERE id = ?
-  `);
-
-  const updateRegionStatusStmt = db.prepare(`
-    UPDATE quote_regions
-    SET last_sync_at = ?, last_sync_status = ?, last_sync_message = ?, updated_at = ?
-    WHERE slug = ?
-  `);
 
   let totalUpdated = 0;
 
@@ -1049,8 +1033,9 @@ export async function syncMarketQuotesFromSources(targetRegionSlug?: string): Pr
       errorMsg = err instanceof Error ? err.message : 'Erro ao acessar fonte primária';
     }
 
-    const existingQuotes = toPlainRows<MarketQuote>(
-      db.prepare('SELECT * FROM market_quotes WHERE region = ?').all(region.slug)
+    const existingQuotes = await query<MarketQuote>(
+      'SELECT * FROM market_quotes WHERE region = $1',
+      [region.slug]
     );
 
     const primarySlugSet = new Set(primaryParsed.map((p) => p.cropSlug));
@@ -1095,6 +1080,18 @@ export async function syncMarketQuotesFromSources(targetRegionSlug?: string): Pr
 
     let primaryUpdated = 0;
     let fallbackUpdated = 0;
+    const updatesToPersist: Array<{
+      id: number;
+      unit: string;
+      minPrice: number;
+      avgPrice: number;
+      maxPrice: number;
+      variationPct: number;
+      trend: QuoteTrend;
+      source: string;
+      notes: string;
+    }> = [];
+
     for (const { item, itemSource, isFallback } of itemsToApply) {
       const current = existingQuotes.find((q) => q.crop_slug === item.cropSlug);
       if (!current) continue;
@@ -1118,18 +1115,18 @@ export async function syncMarketQuotesFromSources(targetRegionSlug?: string): Pr
         item.trend ||
         (computedVar > 0.2 ? 'up' : computedVar < -0.2 ? 'down' : 'stable');
 
-      updateQuoteStmt.run(
-        item.unit || current.unit,
-        item.minPrice,
-        item.avgPrice,
-        item.maxPrice,
-        computedVar,
-        computedTrend,
-        itemSource,
-        item.notes || current.notes,
-        now,
-        current.id
-      );
+      updatesToPersist.push({
+        id: current.id,
+        unit: item.unit || current.unit,
+        minPrice: item.minPrice,
+        avgPrice: item.avgPrice,
+        maxPrice: item.maxPrice,
+        variationPct: computedVar,
+        trend: computedTrend,
+        source: itemSource,
+        notes: item.notes || current.notes,
+      });
+
       if (isFallback) fallbackUpdated += 1;
       else primaryUpdated += 1;
     }
@@ -1157,7 +1154,23 @@ export async function syncMarketQuotesFromSources(targetRegionSlug?: string): Pr
             ? `${fallbackUpdated}/${existingQuotes.length} culturas atualizadas via fonte secundária ao vivo.`
             : `Sem novos dados automáticos (${errorMsg || 'boletim sem tabela'}); mantidos os valores do painel admin.`;
 
-    updateRegionStatusStmt.run(now, regionStatus, regionMsg, now, region.slug);
+    await withTransaction(async (client) => {
+      for (const u of updatesToPersist) {
+        await client.query(
+          `UPDATE market_quotes
+           SET unit = $1, min_price = $2, avg_price = $3, max_price = $4, variation_pct = $5,
+               trend = $6, source = $7, notes = $8, updated_at = $9
+           WHERE id = $10`,
+          [u.unit, u.minPrice, u.avgPrice, u.maxPrice, u.variationPct, u.trend, u.source, u.notes, now, u.id]
+        );
+      }
+      await client.query(
+        `UPDATE quote_regions
+         SET last_sync_at = $1, last_sync_status = $2, last_sync_message = $3, updated_at = $4
+         WHERE slug = $5`,
+        [now, regionStatus, regionMsg, now, region.slug]
+      );
+    });
 
     resultsByRegion.push({
       region: region.slug,
@@ -1174,14 +1187,14 @@ export async function syncMarketQuotesFromSources(targetRegionSlug?: string): Pr
     });
   }
 
-  const totalQuotes = targetRegionSlug
-    ? Number(
-        db
-          .prepare('SELECT COUNT(*) AS count FROM market_quotes WHERE region = ?')
-          .get(targetRegionSlug)?.count ?? 20
+  const totalQuotesRow = targetRegionSlug
+    ? await queryOne<{ count: string | number }>(
+        'SELECT COUNT(*) AS count FROM market_quotes WHERE region = $1',
+        [targetRegionSlug]
       )
-    : Number(db.prepare('SELECT COUNT(*) AS count FROM market_quotes').get()?.count ?? 120);
+    : await queryOne<{ count: string | number }>('SELECT COUNT(*) AS count FROM market_quotes');
 
+  const totalQuotes = Number(totalQuotesRow?.count ?? (targetRegionSlug ? 20 : 120));
   const fallbackCount = Math.max(0, totalQuotes - totalUpdated);
   const overallStatus: 'success' | 'partial' | 'fallback' =
     totalUpdated >= totalQuotes
@@ -1196,15 +1209,16 @@ export async function syncMarketQuotesFromSources(targetRegionSlug?: string): Pr
         fallbackCount > 0 ? ` (${fallbackCount} mantidas/fallback)` : ''
       }.`;
 
-  db.prepare(
-    'INSERT INTO sync_logs (module, status, source, message, updated_count, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-  ).run(
-    'quotes',
-    overallStatus,
-    targetRegionSlug ? resultsByRegion[0]?.sourceUsed || targetRegionSlug : 'Irecê Notícias + Multi-CEASA / CONAB PROHORT',
-    summaryMsg,
-    totalUpdated,
-    now
+  await execute(
+    'INSERT INTO sync_logs (module, status, source, message, updated_count, created_at) VALUES ($1, $2, $3, $4, $5, $6)',
+    [
+      'quotes',
+      overallStatus,
+      targetRegionSlug ? resultsByRegion[0]?.sourceUsed || targetRegionSlug : 'Irecê Notícias + Multi-CEASA / CONAB PROHORT',
+      summaryMsg,
+      totalUpdated,
+      now,
+    ]
   );
 
   return {

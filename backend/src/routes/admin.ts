@@ -1,8 +1,13 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { db, toPlainRow, toPlainRows } from '../db/database.js';
+import { execute, query, queryOne, withTransaction } from '../db/database.js';
 import { requireAdmin, verifySameOrigin } from '../middleware/auth.js';
-import { removeUploadedFile, uploadPopupImage, uploadSupplierLogo } from '../middleware/upload.js';
+import {
+  removeUploadedFile,
+  uploadFileToStorage,
+  uploadPopupImage,
+  uploadSupplierLogo,
+} from '../middleware/upload.js';
 import {
   listMarketQuotes,
   listQuoteRegions,
@@ -125,43 +130,52 @@ const settingsSchema = z.object({
   store_hours_petrolina: z.string().trim().min(3).max(140),
 });
 
-router.get('/overview', (_req, res) => {
-  const suppliersCount = Number(db.prepare('SELECT COUNT(*) AS c FROM suppliers').get()?.c ?? 0);
-  const quotesCount = Number(db.prepare('SELECT COUNT(*) AS c FROM market_quotes').get()?.c ?? 0);
-  const regionsCount = Number(
-    db.prepare('SELECT COUNT(*) AS c FROM quote_regions WHERE is_active = 1').get()?.c ?? 0
-  );
-  const activePopupsCount = Number(
-    db.prepare('SELECT COUNT(*) AS c FROM popup_announcements WHERE is_active = 1').get()?.c ?? 0
-  );
-  const newContactsCount = Number(
-    db.prepare("SELECT COUNT(*) AS c FROM contact_requests WHERE status = 'novo'").get()?.c ?? 0
-  );
-  const totalContactsCount = Number(
-    db.prepare('SELECT COUNT(*) AS c FROM contact_requests').get()?.c ?? 0
-  );
-
-  const quotes = listMarketQuotes();
-  const weatherLastUpdated = getWeatherLastUpdated();
-  const syncLogs = toPlainRows(
-    db.prepare('SELECT * FROM sync_logs ORDER BY id DESC LIMIT 12').all()
-  );
-
-  res.json({
-    counts: {
-      suppliers: suppliersCount,
-      quotes: quotesCount,
-      regions: regionsCount,
-      activePopups: activePopupsCount,
-      newContacts: newContactsCount,
-      totalContacts: totalContactsCount,
-    },
-    timestamps: {
-      quotesLastUpdated: quotes.lastUpdated,
+router.get('/overview', async (_req, res, next) => {
+  try {
+    const [
+      suppliersRow,
+      quotesRow,
+      regionsRow,
+      activePopupsRow,
+      newContactsRow,
+      totalContactsRow,
+      quotes,
       weatherLastUpdated,
-    },
-    syncLogs,
-  });
+      syncLogs,
+    ] = await Promise.all([
+      queryOne<{ c: string | number }>('SELECT COUNT(*) AS c FROM suppliers'),
+      queryOne<{ c: string | number }>('SELECT COUNT(*) AS c FROM market_quotes'),
+      queryOne<{ c: string | number }>('SELECT COUNT(*) AS c FROM quote_regions WHERE is_active = 1'),
+      queryOne<{ c: string | number }>(
+        'SELECT COUNT(*) AS c FROM popup_announcements WHERE is_active = 1'
+      ),
+      queryOne<{ c: string | number }>(
+        "SELECT COUNT(*) AS c FROM contact_requests WHERE status = 'novo'"
+      ),
+      queryOne<{ c: string | number }>('SELECT COUNT(*) AS c FROM contact_requests'),
+      listMarketQuotes(),
+      getWeatherLastUpdated(),
+      query('SELECT * FROM sync_logs ORDER BY id DESC LIMIT 12'),
+    ]);
+
+    res.json({
+      counts: {
+        suppliers: Number(suppliersRow?.c ?? 0),
+        quotes: Number(quotesRow?.c ?? 0),
+        regions: Number(regionsRow?.c ?? 0),
+        activePopups: Number(activePopupsRow?.c ?? 0),
+        newContacts: Number(newContactsRow?.c ?? 0),
+        totalContacts: Number(totalContactsRow?.c ?? 0),
+      },
+      timestamps: {
+        quotesLastUpdated: quotes.lastUpdated,
+        weatherLastUpdated,
+      },
+      syncLogs,
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 // Climatologia e Cotações
@@ -174,57 +188,71 @@ router.post('/weather/refresh', async (_req, res, next) => {
   }
 });
 
-router.get('/quotes', (_req, res) => {
-  res.json(listMarketQuotes(false));
+router.get('/quotes', async (_req, res, next) => {
+  try {
+    res.json(await listMarketQuotes(false));
+  } catch (err) {
+    next(err);
+  }
 });
 
-router.get('/quote-regions', (_req, res) => {
-  res.json({ regions: listQuoteRegions(false) });
+router.get('/quote-regions', async (_req, res, next) => {
+  try {
+    res.json({ regions: await listQuoteRegions(false) });
+  } catch (err) {
+    next(err);
+  }
 });
 
-router.put('/quote-regions/:slug', (req, res) => {
-  const slug = String(req.params.slug || '').trim();
-  const existing = toPlainRow<{ slug: string; display_order: number }>(
-    db.prepare('SELECT slug, display_order FROM quote_regions WHERE slug = ?').get(slug)
-  );
-  if (!existing) {
-    res.status(404).json({ error: 'Região não encontrada.' });
-    return;
+router.put('/quote-regions/:slug', async (req, res, next) => {
+  try {
+    const slug = String(req.params.slug || '').trim();
+    const existing = await queryOne<{ slug: string; display_order: number }>(
+      'SELECT slug, display_order FROM quote_regions WHERE slug = $1',
+      [slug]
+    );
+    if (!existing) {
+      res.status(404).json({ error: 'Região não encontrada.' });
+      return;
+    }
+
+    const parsed = quoteRegionUpdateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Configuração de região inválida.',
+      });
+      return;
+    }
+
+    const d = parsed.data;
+    const now = new Date().toISOString();
+    await execute(
+      `UPDATE quote_regions
+       SET name = $1, short_name = $2, source_label = $3, source_url = $4, fallback_url = $5,
+           parser_type = $6, fallback_parser_type = $7, auto_sync_enabled = $8, is_active = $9,
+           display_order = $10, updated_at = $11
+       WHERE slug = $12`,
+      [
+        d.name,
+        d.short_name,
+        d.source_label,
+        d.source_url,
+        d.fallback_url,
+        d.parser_type,
+        d.fallback_parser_type,
+        d.auto_sync_enabled ? 1 : 0,
+        d.is_active ? 1 : 0,
+        d.display_order ?? existing.display_order,
+        now,
+        slug,
+      ]
+    );
+
+    const region = await queryOne('SELECT * FROM quote_regions WHERE slug = $1', [slug]);
+    res.json({ region, ...(await listMarketQuotes(false)) });
+  } catch (err) {
+    next(err);
   }
-
-  const parsed = quoteRegionUpdateSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({
-      error: parsed.error.issues[0]?.message || 'Configuração de região inválida.',
-    });
-    return;
-  }
-
-  const d = parsed.data;
-  const now = new Date().toISOString();
-  db.prepare(
-    `UPDATE quote_regions
-     SET name = ?, short_name = ?, source_label = ?, source_url = ?, fallback_url = ?,
-         parser_type = ?, fallback_parser_type = ?, auto_sync_enabled = ?, is_active = ?,
-         display_order = ?, updated_at = ?
-     WHERE slug = ?`
-  ).run(
-    d.name,
-    d.short_name,
-    d.source_label,
-    d.source_url,
-    d.fallback_url,
-    d.parser_type,
-    d.fallback_parser_type,
-    d.auto_sync_enabled ? 1 : 0,
-    d.is_active ? 1 : 0,
-    d.display_order ?? existing.display_order,
-    now,
-    slug
-  );
-
-  const region = toPlainRow(db.prepare('SELECT * FROM quote_regions WHERE slug = ?').get(slug));
-  res.json({ region, ...listMarketQuotes(false) });
 });
 
 router.post('/quotes/sync', async (req, res, next) => {
@@ -234,7 +262,7 @@ router.post('/quotes/sync', async (req, res, next) => {
         ? req.body.region.trim()
         : undefined;
     const syncResult = await syncMarketQuotesFromSources(regionSlug);
-    const quotes = listMarketQuotes(false);
+    const quotes = await listMarketQuotes(false);
     res.json({
       syncResult,
       ...quotes,
@@ -244,24 +272,86 @@ router.post('/quotes/sync', async (req, res, next) => {
   }
 });
 
-router.put('/quotes/batch', (req, res) => {
-  const parsed = batchQuotesSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Dados de cotações inválidos.' });
-    return;
-  }
-
-  const now = new Date().toISOString();
-  const updateStmt = db.prepare(`
-    UPDATE market_quotes
-    SET unit = ?, min_price = ?, avg_price = ?, max_price = ?, variation_pct = ?, trend = ?, notes = ?, source = ?, updated_at = ?
-    WHERE id = ?
-  `);
-
-  db.exec('BEGIN');
+router.put('/quotes/batch', async (req, res, next) => {
   try {
-    for (const q of parsed.data.quotes) {
-      updateStmt.run(
+    const parsed = batchQuotesSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res
+        .status(400)
+        .json({ error: parsed.error.issues[0]?.message || 'Dados de cotações inválidos.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+
+    await withTransaction(async (client) => {
+      for (const q of parsed.data.quotes) {
+        await client.query(
+          `UPDATE market_quotes
+           SET unit = $1, min_price = $2, avg_price = $3, max_price = $4,
+               variation_pct = $5, trend = $6, notes = $7, source = $8, updated_at = $9
+           WHERE id = $10`,
+          [
+            q.unit,
+            q.min_price,
+            q.avg_price,
+            q.max_price,
+            q.variation_pct,
+            q.trend,
+            q.notes || '',
+            'Painel Administrativo Agricom',
+            now,
+            q.id,
+          ]
+        );
+      }
+      if (parsed.data.region) {
+        await client.query(
+          `UPDATE quote_regions
+           SET last_sync_at = $1, last_sync_status = 'success',
+               last_sync_message = 'Valores ajustados manualmente no Painel Admin.', updated_at = $2
+           WHERE slug = $3`,
+          [now, now, parsed.data.region]
+        );
+      }
+    });
+
+    await execute(
+      'INSERT INTO sync_logs (module, status, source, message, updated_count, created_at) VALUES ($1, $2, $3, $4, $5, $6)',
+      [
+        'quotes',
+        'success',
+        'Painel Administrativo Agricom',
+        `${parsed.data.quotes.length} cotações atualizadas manualmente pela equipe Agricom.`,
+        parsed.data.quotes.length,
+        now,
+      ]
+    );
+
+    res.json(await listMarketQuotes(false));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.put('/quotes/:id', async (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    const parsed = quoteItemUpdateSchema.safeParse({ ...req.body, id });
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Dados inválidos.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const q = parsed.data;
+    const updated = await queryOne(
+      `UPDATE market_quotes
+       SET unit = $1, min_price = $2, avg_price = $3, max_price = $4,
+           variation_pct = $5, trend = $6, notes = $7, source = $8, updated_at = $9
+       WHERE id = $10
+       RETURNING *`,
+      [
         q.unit,
         q.min_price,
         q.avg_price,
@@ -271,411 +361,429 @@ router.put('/quotes/batch', (req, res) => {
         q.notes || '',
         'Painel Administrativo Agricom',
         now,
-        q.id
-      );
-    }
-    if (parsed.data.region) {
-      db.prepare(
-        `UPDATE quote_regions
-         SET last_sync_at = ?, last_sync_status = 'success',
-             last_sync_message = 'Valores ajustados manualmente no Painel Admin.', updated_at = ?
-         WHERE slug = ?`
-      ).run(now, now, parsed.data.region);
-    }
-    db.exec('COMMIT');
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
-
-  db.prepare(
-    'INSERT INTO sync_logs (module, status, source, message, updated_count, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-  ).run(
-    'quotes',
-    'success',
-    'Painel Administrativo Agricom',
-    `${parsed.data.quotes.length} cotações atualizadas manualmente pela equipe Agricom.`,
-    parsed.data.quotes.length,
-    now
-  );
-
-  res.json(listMarketQuotes(false));
-});
-
-router.put('/quotes/:id', (req, res) => {
-  const id = Number(req.params.id);
-  const parsed = quoteItemUpdateSchema.safeParse({ ...req.body, id });
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Dados inválidos.' });
-    return;
-  }
-
-  const now = new Date().toISOString();
-  const q = parsed.data;
-  const info = db
-    .prepare(
-      `UPDATE market_quotes
-       SET unit = ?, min_price = ?, avg_price = ?, max_price = ?, variation_pct = ?, trend = ?, notes = ?, source = ?, updated_at = ?
-       WHERE id = ?`
-    )
-    .run(
-      q.unit,
-      q.min_price,
-      q.avg_price,
-      q.max_price,
-      q.variation_pct,
-      q.trend,
-      q.notes || '',
-      'Painel Administrativo Agricom',
-      now,
-      id
+        id,
+      ]
     );
 
-  if (Number(info.changes) === 0) {
-    res.status(404).json({ error: 'Cotação não encontrada.' });
-    return;
-  }
+    if (!updated) {
+      res.status(404).json({ error: 'Cotação não encontrada.' });
+      return;
+    }
 
-  const updated = toPlainRow(db.prepare('SELECT * FROM market_quotes WHERE id = ?').get(id));
-  res.json({ quote: updated });
+    res.json({ quote: updated });
+  } catch (err) {
+    next(err);
+  }
 });
 
 // Fornecedores
-router.get('/suppliers', (_req, res) => {
-  const suppliers = toPlainRows(
-    db.prepare('SELECT * FROM suppliers ORDER BY display_order ASC, id ASC').all()
-  );
-  res.json({ suppliers });
+router.get('/suppliers', async (_req, res, next) => {
+  try {
+    const suppliers = await query('SELECT * FROM suppliers ORDER BY display_order ASC, id ASC');
+    res.json({ suppliers });
+  } catch (err) {
+    next(err);
+  }
 });
 
-router.post('/suppliers', uploadSupplierLogo.single('logo'), (req, res) => {
-  const parsed = supplierPayloadSchema.safeParse(req.body);
-  if (!parsed.success) {
-    if (req.file) removeUploadedFile(`/uploads/suppliers/${req.file.filename}`);
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Dados do fornecedor inválidos.' });
-    return;
-  }
+router.post('/suppliers', uploadSupplierLogo.single('logo'), async (req, res, next) => {
+  let uploadedLogoUrl = '';
+  try {
+    const parsed = supplierPayloadSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Dados do fornecedor inválidos.',
+      });
+      return;
+    }
 
-  const data = parsed.data;
-  const now = new Date().toISOString();
-  const logoUrl = req.file ? `/uploads/suppliers/${req.file.filename}` : '';
-  const maxOrderRow = db.prepare('SELECT COALESCE(MAX(display_order), 0) AS m FROM suppliers').get();
-  const order = data.display_order > 0 ? data.display_order : Number(maxOrderRow?.m ?? 0) + 1;
+    const data = parsed.data;
+    const now = new Date().toISOString();
+    if (req.file) {
+      uploadedLogoUrl = await uploadFileToStorage(req.file, 'suppliers');
+    }
 
-  const result = db
-    .prepare(
+    const maxOrderRow = await queryOne<{ m: string | number }>(
+      'SELECT COALESCE(MAX(display_order), 0) AS m FROM suppliers'
+    );
+    const order = data.display_order > 0 ? data.display_order : Number(maxOrderRow?.m ?? 0) + 1;
+
+    const supplier = await queryOne(
       `INSERT INTO suppliers (name, category, description, website_url, logo_url, accent_color, display_order, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      data.name,
-      data.category,
-      data.description,
-      data.website_url,
-      logoUrl,
-      data.accent_color,
-      order,
-      now,
-      now
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+       RETURNING *`,
+      [
+        data.name,
+        data.category,
+        data.description,
+        data.website_url,
+        uploadedLogoUrl,
+        data.accent_color,
+        order,
+        now,
+        now,
+      ]
     );
 
-  const supplier = toPlainRow(
-    db.prepare('SELECT * FROM suppliers WHERE id = ?').get(Number(result.lastInsertRowid))
-  );
-  res.status(201).json({ supplier });
+    res.status(201).json({ supplier });
+  } catch (err) {
+    if (uploadedLogoUrl) {
+      await removeUploadedFile(uploadedLogoUrl);
+    }
+    next(err);
+  }
 });
 
-router.put('/suppliers/:id', uploadSupplierLogo.single('logo'), (req, res) => {
-  const id = Number(req.params.id);
-  const existing = toPlainRow<{ id: number; logo_url: string; display_order: number }>(
-    db.prepare('SELECT * FROM suppliers WHERE id = ?').get(id)
-  );
-  if (!existing) {
-    if (req.file) removeUploadedFile(`/uploads/suppliers/${req.file.filename}`);
-    res.status(404).json({ error: 'Fornecedor não encontrado.' });
-    return;
+router.put('/suppliers/:id', uploadSupplierLogo.single('logo'), async (req, res, next) => {
+  let newUploadedUrl = '';
+  try {
+    const id = Number(req.params.id);
+    const existing = await queryOne<{ id: number; logo_url: string; display_order: number }>(
+      'SELECT * FROM suppliers WHERE id = $1',
+      [id]
+    );
+    if (!existing) {
+      res.status(404).json({ error: 'Fornecedor não encontrado.' });
+      return;
+    }
+
+    const parsed = supplierPayloadSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Dados inválidos.' });
+      return;
+    }
+
+    const data = parsed.data;
+    let logoUrl = existing.logo_url;
+
+    if (req.file) {
+      newUploadedUrl = await uploadFileToStorage(req.file, 'suppliers');
+      logoUrl = newUploadedUrl;
+    } else if (data.remove_logo === 'true') {
+      logoUrl = '';
+    }
+
+    const now = new Date().toISOString();
+    const supplier = await queryOne(
+      `UPDATE suppliers
+       SET name = $1, category = $2, description = $3, website_url = $4, logo_url = $5,
+           accent_color = $6, display_order = $7, updated_at = $8
+       WHERE id = $9
+       RETURNING *`,
+      [
+        data.name,
+        data.category,
+        data.description,
+        data.website_url,
+        logoUrl,
+        data.accent_color,
+        data.display_order || existing.display_order,
+        now,
+        id,
+      ]
+    );
+
+    if ((newUploadedUrl || data.remove_logo === 'true') && existing.logo_url) {
+      await removeUploadedFile(existing.logo_url);
+    }
+
+    res.json({ supplier });
+  } catch (err) {
+    if (newUploadedUrl) {
+      await removeUploadedFile(newUploadedUrl);
+    }
+    next(err);
   }
-
-  const parsed = supplierPayloadSchema.safeParse(req.body);
-  if (!parsed.success) {
-    if (req.file) removeUploadedFile(`/uploads/suppliers/${req.file.filename}`);
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Dados inválidos.' });
-    return;
-  }
-
-  const data = parsed.data;
-  let logoUrl = existing.logo_url;
-
-  if (req.file) {
-    removeUploadedFile(existing.logo_url);
-    logoUrl = `/uploads/suppliers/${req.file.filename}`;
-  } else if (data.remove_logo === 'true') {
-    removeUploadedFile(existing.logo_url);
-    logoUrl = '';
-  }
-
-  const now = new Date().toISOString();
-  db.prepare(
-    `UPDATE suppliers
-     SET name = ?, category = ?, description = ?, website_url = ?, logo_url = ?, accent_color = ?, display_order = ?, updated_at = ?
-     WHERE id = ?`
-  ).run(
-    data.name,
-    data.category,
-    data.description,
-    data.website_url,
-    logoUrl,
-    data.accent_color,
-    data.display_order || existing.display_order,
-    now,
-    id
-  );
-
-  const supplier = toPlainRow(db.prepare('SELECT * FROM suppliers WHERE id = ?').get(id));
-  res.json({ supplier });
 });
 
-router.delete('/suppliers/:id', (req, res) => {
-  const id = Number(req.params.id);
-  const existing = toPlainRow<{ id: number; logo_url: string }>(
-    db.prepare('SELECT id, logo_url FROM suppliers WHERE id = ?').get(id)
-  );
-  if (!existing) {
-    res.status(404).json({ error: 'Fornecedor não encontrado.' });
-    return;
-  }
+router.delete('/suppliers/:id', async (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    const existing = await queryOne<{ id: number; logo_url: string }>(
+      'SELECT id, logo_url FROM suppliers WHERE id = $1',
+      [id]
+    );
+    if (!existing) {
+      res.status(404).json({ error: 'Fornecedor não encontrado.' });
+      return;
+    }
 
-  removeUploadedFile(existing.logo_url);
-  db.prepare('DELETE FROM suppliers WHERE id = ?').run(id);
-  res.json({ ok: true });
+    await removeUploadedFile(existing.logo_url);
+    await execute('DELETE FROM suppliers WHERE id = $1', [id]);
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
 });
 
 // Solicitações de Contato
-router.get('/contacts', (_req, res) => {
-  const rows = toPlainRows<{
-    id: number;
-    name: string;
-    phone: string;
-    email: string;
-    unit: string;
-    subject: string;
-    message: string;
-    status: string;
-    created_at: string;
-    updated_at: string;
-  }>(db.prepare('SELECT * FROM contact_requests ORDER BY id DESC').all());
+router.get('/contacts', async (_req, res, next) => {
+  try {
+    const rows = await query<{
+      id: number;
+      name: string;
+      phone: string;
+      email: string;
+      unit: string;
+      subject: string;
+      message: string;
+      status: string;
+      created_at: string;
+      updated_at: string;
+    }>('SELECT * FROM contact_requests ORDER BY id DESC');
 
-  const contacts = rows.map((c) => ({
-    ...c,
-    whatsapp_link: buildWhatsAppLink(
-      c.phone,
-      `Olá ${c.name}! Recebemos sua mensagem sobre "${c.subject || 'atendimento Agricom'}" no site da Agricom Produtos Agrícolas.`
-    ),
-  }));
+    const contacts = rows.map((c) => ({
+      ...c,
+      whatsapp_link: buildWhatsAppLink(
+        c.phone,
+        `Olá ${c.name}! Recebemos sua mensagem sobre "${c.subject || 'atendimento Agricom'}" no site da Agricom Produtos Agrícolas.`
+      ),
+    }));
 
-  res.json({ contacts });
+    res.json({ contacts });
+  } catch (err) {
+    next(err);
+  }
 });
 
-router.patch('/contacts/:id', (req, res) => {
-  const id = Number(req.params.id);
-  const schema = z.object({ status: z.enum(['novo', 'em_contato', 'concluido']) });
-  const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Status inválido.' });
-    return;
-  }
+router.patch('/contacts/:id', async (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    const schema = z.object({ status: z.enum(['novo', 'em_contato', 'concluido']) });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Status inválido.' });
+      return;
+    }
 
-  const now = new Date().toISOString();
-  const info = db
-    .prepare('UPDATE contact_requests SET status = ?, updated_at = ? WHERE id = ?')
-    .run(parsed.data.status, now, id);
-  if (Number(info.changes) === 0) {
-    res.status(404).json({ error: 'Solicitação não encontrada.' });
-    return;
-  }
+    const now = new Date().toISOString();
+    const contact = await queryOne(
+      'UPDATE contact_requests SET status = $1, updated_at = $2 WHERE id = $3 RETURNING *',
+      [parsed.data.status, now, id]
+    );
+    if (!contact) {
+      res.status(404).json({ error: 'Solicitação não encontrada.' });
+      return;
+    }
 
-  const contact = toPlainRow(db.prepare('SELECT * FROM contact_requests WHERE id = ?').get(id));
-  res.json({ contact });
+    res.json({ contact });
+  } catch (err) {
+    next(err);
+  }
 });
 
-router.delete('/contacts/:id', (req, res) => {
-  const id = Number(req.params.id);
-  const info = db.prepare('DELETE FROM contact_requests WHERE id = ?').run(id);
-  if (Number(info.changes) === 0) {
-    res.status(404).json({ error: 'Solicitação não encontrada.' });
-    return;
+router.delete('/contacts/:id', async (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    const info = await execute('DELETE FROM contact_requests WHERE id = $1', [id]);
+    if (info.rowCount === 0) {
+      res.status(404).json({ error: 'Solicitação não encontrada.' });
+      return;
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
   }
-  res.json({ ok: true });
 });
 
 // Anúncios Popup
-router.get('/popups', (_req, res) => {
-  const popups = toPlainRows(
-    db.prepare('SELECT * FROM popup_announcements ORDER BY priority ASC, id DESC').all()
-  );
-  res.json({ popups });
+router.get('/popups', async (_req, res, next) => {
+  try {
+    const popups = await query(
+      'SELECT * FROM popup_announcements ORDER BY priority ASC, id DESC'
+    );
+    res.json({ popups });
+  } catch (err) {
+    next(err);
+  }
 });
 
-router.post('/popups', uploadPopupImage.single('image'), (req, res) => {
-  const parsed = popupPayloadSchema.safeParse(req.body);
-  if (!parsed.success) {
-    if (req.file) removeUploadedFile(`/uploads/popups/${req.file.filename}`);
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Dados do anúncio inválidos.' });
-    return;
-  }
+router.post('/popups', uploadPopupImage.single('image'), async (req, res, next) => {
+  let uploadedImageUrl = '';
+  try {
+    const parsed = popupPayloadSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Dados do anúncio inválidos.',
+      });
+      return;
+    }
 
-  const d = parsed.data;
-  const now = new Date().toISOString();
-  const imageUrl = req.file ? `/uploads/popups/${req.file.filename}` : '';
+    const d = parsed.data;
+    const now = new Date().toISOString();
+    if (req.file) {
+      uploadedImageUrl = await uploadFileToStorage(req.file, 'popups');
+    }
 
-  const result = db
-    .prepare(
+    const popup = await queryOne(
       `INSERT INTO popup_announcements (
         title, description, badge_text, image_url, cta_label, cta_type, cta_target, is_active, priority, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      d.title,
-      d.description,
-      d.badge_text,
-      imageUrl,
-      d.cta_label,
-      d.cta_type,
-      d.cta_target,
-      d.is_active ? 1 : 0,
-      d.priority,
-      now,
-      now
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+      RETURNING *`,
+      [
+        d.title,
+        d.description,
+        d.badge_text,
+        uploadedImageUrl,
+        d.cta_label,
+        d.cta_type,
+        d.cta_target,
+        d.is_active ? 1 : 0,
+        d.priority,
+        now,
+        now,
+      ]
     );
 
-  const popup = toPlainRow(
-    db.prepare('SELECT * FROM popup_announcements WHERE id = ?').get(Number(result.lastInsertRowid))
-  );
-  res.status(201).json({ popup });
+    res.status(201).json({ popup });
+  } catch (err) {
+    if (uploadedImageUrl) {
+      await removeUploadedFile(uploadedImageUrl);
+    }
+    next(err);
+  }
 });
 
-router.put('/popups/:id', uploadPopupImage.single('image'), (req, res) => {
-  const id = Number(req.params.id);
-  const existing = toPlainRow<{ id: number; image_url: string }>(
-    db.prepare('SELECT * FROM popup_announcements WHERE id = ?').get(id)
-  );
-  if (!existing) {
-    if (req.file) removeUploadedFile(`/uploads/popups/${req.file.filename}`);
-    res.status(404).json({ error: 'Anúncio não encontrado.' });
-    return;
+router.put('/popups/:id', uploadPopupImage.single('image'), async (req, res, next) => {
+  let newUploadedUrl = '';
+  try {
+    const id = Number(req.params.id);
+    const existing = await queryOne<{ id: number; image_url: string }>(
+      'SELECT * FROM popup_announcements WHERE id = $1',
+      [id]
+    );
+    if (!existing) {
+      res.status(404).json({ error: 'Anúncio não encontrado.' });
+      return;
+    }
+
+    const parsed = popupPayloadSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Dados inválidos.' });
+      return;
+    }
+
+    const d = parsed.data;
+    let imageUrl = existing.image_url;
+    if (req.file) {
+      newUploadedUrl = await uploadFileToStorage(req.file, 'popups');
+      imageUrl = newUploadedUrl;
+    } else if (d.remove_image === 'true') {
+      imageUrl = '';
+    }
+
+    const now = new Date().toISOString();
+    const popup = await queryOne(
+      `UPDATE popup_announcements
+       SET title = $1, description = $2, badge_text = $3, image_url = $4, cta_label = $5,
+           cta_type = $6, cta_target = $7, is_active = $8, priority = $9, updated_at = $10
+       WHERE id = $11
+       RETURNING *`,
+      [
+        d.title,
+        d.description,
+        d.badge_text,
+        imageUrl,
+        d.cta_label,
+        d.cta_type,
+        d.cta_target,
+        d.is_active ? 1 : 0,
+        d.priority,
+        now,
+        id,
+      ]
+    );
+
+    if ((newUploadedUrl || d.remove_image === 'true') && existing.image_url) {
+      await removeUploadedFile(existing.image_url);
+    }
+
+    res.json({ popup });
+  } catch (err) {
+    if (newUploadedUrl) {
+      await removeUploadedFile(newUploadedUrl);
+    }
+    next(err);
   }
-
-  const parsed = popupPayloadSchema.safeParse(req.body);
-  if (!parsed.success) {
-    if (req.file) removeUploadedFile(`/uploads/popups/${req.file.filename}`);
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Dados inválidos.' });
-    return;
-  }
-
-  const d = parsed.data;
-  let imageUrl = existing.image_url;
-  if (req.file) {
-    removeUploadedFile(existing.image_url);
-    imageUrl = `/uploads/popups/${req.file.filename}`;
-  } else if (d.remove_image === 'true') {
-    removeUploadedFile(existing.image_url);
-    imageUrl = '';
-  }
-
-  const now = new Date().toISOString();
-  db.prepare(
-    `UPDATE popup_announcements
-     SET title = ?, description = ?, badge_text = ?, image_url = ?, cta_label = ?, cta_type = ?, cta_target = ?, is_active = ?, priority = ?, updated_at = ?
-     WHERE id = ?`
-  ).run(
-    d.title,
-    d.description,
-    d.badge_text,
-    imageUrl,
-    d.cta_label,
-    d.cta_type,
-    d.cta_target,
-    d.is_active ? 1 : 0,
-    d.priority,
-    now,
-    id
-  );
-
-  const popup = toPlainRow(db.prepare('SELECT * FROM popup_announcements WHERE id = ?').get(id));
-  res.json({ popup });
 });
 
-router.patch('/popups/:id/toggle', (req, res) => {
-  const id = Number(req.params.id);
-  const existing = toPlainRow<{ id: number; is_active: number }>(
-    db.prepare('SELECT id, is_active FROM popup_announcements WHERE id = ?').get(id)
-  );
-  if (!existing) {
-    res.status(404).json({ error: 'Anúncio não encontrado.' });
-    return;
-  }
+router.patch('/popups/:id/toggle', async (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    const existing = await queryOne<{ id: number; is_active: number }>(
+      'SELECT id, is_active FROM popup_announcements WHERE id = $1',
+      [id]
+    );
+    if (!existing) {
+      res.status(404).json({ error: 'Anúncio não encontrado.' });
+      return;
+    }
 
-  const nextActive = existing.is_active ? 0 : 1;
-  db.prepare('UPDATE popup_announcements SET is_active = ?, updated_at = ? WHERE id = ?').run(
-    nextActive,
-    new Date().toISOString(),
-    id
-  );
-  const popup = toPlainRow(db.prepare('SELECT * FROM popup_announcements WHERE id = ?').get(id));
-  res.json({ popup });
+    const nextActive = existing.is_active ? 0 : 1;
+    const popup = await queryOne(
+      'UPDATE popup_announcements SET is_active = $1, updated_at = $2 WHERE id = $3 RETURNING *',
+      [nextActive, new Date().toISOString(), id]
+    );
+    res.json({ popup });
+  } catch (err) {
+    next(err);
+  }
 });
 
-router.delete('/popups/:id', (req, res) => {
-  const id = Number(req.params.id);
-  const existing = toPlainRow<{ id: number; image_url: string }>(
-    db.prepare('SELECT id, image_url FROM popup_announcements WHERE id = ?').get(id)
-  );
-  if (!existing) {
-    res.status(404).json({ error: 'Anúncio não encontrado.' });
-    return;
+router.delete('/popups/:id', async (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    const existing = await queryOne<{ id: number; image_url: string }>(
+      'SELECT id, image_url FROM popup_announcements WHERE id = $1',
+      [id]
+    );
+    if (!existing) {
+      res.status(404).json({ error: 'Anúncio não encontrado.' });
+      return;
+    }
+    await removeUploadedFile(existing.image_url);
+    await execute('DELETE FROM popup_announcements WHERE id = $1', [id]);
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
   }
-  removeUploadedFile(existing.image_url);
-  db.prepare('DELETE FROM popup_announcements WHERE id = ?').run(id);
-  res.json({ ok: true });
 });
 
 // Configurações Comerciais
-router.get('/settings', (_req, res) => {
-  res.json({
-    settings: getSettingsMap(),
-    preview: getPublicSiteConfig(),
-  });
+router.get('/settings', async (_req, res, next) => {
+  try {
+    const [settings, preview] = await Promise.all([getSettingsMap(), getPublicSiteConfig()]);
+    res.json({ settings, preview });
+  } catch (err) {
+    next(err);
+  }
 });
 
-router.put('/settings', (req, res) => {
-  const parsed = settingsSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Configurações inválidas.' });
-    return;
-  }
-
-  const now = new Date().toISOString();
-  const upsert = db.prepare(`
-    INSERT INTO settings (key, value, updated_at)
-    VALUES (?, ?, ?)
-    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-  `);
-
-  db.exec('BEGIN');
+router.put('/settings', async (req, res, next) => {
   try {
-    for (const [key, value] of Object.entries(parsed.data)) {
-      upsert.run(key, String(value), now);
+    const parsed = settingsSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Configurações inválidas.' });
+      return;
     }
-    db.exec('COMMIT');
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
 
-  res.json({
-    settings: getSettingsMap(),
-    preview: getPublicSiteConfig(),
-  });
+    const now = new Date().toISOString();
+    await withTransaction(async (client) => {
+      for (const [key, value] of Object.entries(parsed.data)) {
+        await client.query(
+          `INSERT INTO settings (key, value, updated_at)
+           VALUES ($1, $2, $3)
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
+          [key, String(value), now]
+        );
+      }
+    });
+
+    const [settings, preview] = await Promise.all([getSettingsMap(), getPublicSiteConfig()]);
+    res.json({ settings, preview });
+  } catch (err) {
+    next(err);
+  }
 });
 
 export default router;

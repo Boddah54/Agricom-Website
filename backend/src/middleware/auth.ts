@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
-import { db, toPlainRow } from '../db/database.js';
+import { execute, queryOne } from '../db/database.js';
 
 export const SESSION_COOKIE_NAME = 'agricom_session';
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 horas
@@ -16,7 +16,7 @@ export function assertProductionSecrets(): void {
   const secret = (process.env.SESSION_SECRET || '').trim();
   if (secret.length < 32 || WEAK_SECRETS.has(secret)) {
     throw new Error(
-      'Em produção (NODE_ENV=production), defina SESSION_SECRET no .env com uma chave aleatória forte de pelo menos 32 caracteres.'
+      'Em produção (NODE_ENV=production), defina SESSION_SECRET nas variáveis de ambiente com uma chave aleatória forte de pelo menos 32 caracteres.'
     );
   }
 }
@@ -72,38 +72,42 @@ export function hashSessionToken(token: string): string {
   return crypto.createHmac('sha256', secret).update(token).digest('hex');
 }
 
-export function createAdminSession(userId: number, req: Request): { token: string; expiresAt: string } {
+export async function createAdminSession(
+  userId: number,
+  req: Request
+): Promise<{ token: string; expiresAt: string }> {
   const now = new Date();
   const expiresAt = new Date(now.getTime() + SESSION_TTL_MS).toISOString();
   const token = crypto.randomBytes(32).toString('hex');
   const tokenHash = hashSessionToken(token);
 
   // Remove sessões expiradas
-  db.prepare('DELETE FROM admin_sessions WHERE expires_at <= ?').run(now.toISOString());
+  await execute('DELETE FROM admin_sessions WHERE expires_at <= $1', [now.toISOString()]);
 
-  db.prepare(`
-    INSERT INTO admin_sessions (user_id, token_hash, expires_at, created_at, ip_address, user_agent)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `).run(
-    userId,
-    tokenHash,
-    expiresAt,
-    now.toISOString(),
-    req.ip || req.socket.remoteAddress || '',
-    String(req.headers['user-agent'] || '').slice(0, 250)
+  await execute(
+    `INSERT INTO admin_sessions (user_id, token_hash, expires_at, created_at, ip_address, user_agent)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [
+      userId,
+      tokenHash,
+      expiresAt,
+      now.toISOString(),
+      req.ip || req.socket.remoteAddress || '',
+      String(req.headers['user-agent'] || '').slice(0, 250),
+    ]
   );
 
   return { token, expiresAt };
 }
 
-export function revokeAdminSession(token: string): void {
+export async function revokeAdminSession(token: string): Promise<void> {
   if (!token) return;
   const tokenHash = hashSessionToken(token);
-  db.prepare('DELETE FROM admin_sessions WHERE token_hash = ?').run(tokenHash);
+  await execute('DELETE FROM admin_sessions WHERE token_hash = $1', [tokenHash]);
 }
 
 export function getCookieOptions() {
-  const isProd = process.env.NODE_ENV === 'production';
+  const isProd = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
   return {
     httpOnly: true,
     sameSite: 'lax' as const,
@@ -113,45 +117,50 @@ export function getCookieOptions() {
   };
 }
 
-export function requireAdmin(req: Request, res: Response, next: NextFunction): void {
-  const token = req.cookies?.[SESSION_COOKIE_NAME];
-  if (!token || typeof token !== 'string') {
-    res.status(401).json({ error: 'Sessão administrativa não autenticada.' });
-    return;
+export async function requireAdmin(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const token = req.cookies?.[SESSION_COOKIE_NAME];
+    if (!token || typeof token !== 'string') {
+      res.status(401).json({ error: 'Sessão administrativa não autenticada.' });
+      return;
+    }
+
+    const tokenHash = hashSessionToken(token);
+    const row = await queryOne<{
+      session_id: number;
+      expires_at: string;
+      user_id: number;
+      username: string;
+    }>(
+      `SELECT s.id AS session_id, s.expires_at, u.id AS user_id, u.username
+       FROM admin_sessions s
+       JOIN admin_users u ON u.id = s.user_id
+       WHERE s.token_hash = $1`,
+      [tokenHash]
+    );
+
+    if (!row) {
+      res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+      return;
+    }
+
+    if (new Date(row.expires_at).getTime() <= Date.now()) {
+      await execute('DELETE FROM admin_sessions WHERE id = $1', [row.session_id]);
+      res.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
+      res.status(401).json({ error: 'Sessão expirada. Faça login novamente.' });
+      return;
+    }
+
+    req.adminUser = {
+      id: row.user_id,
+      username: row.username,
+    };
+    next();
+  } catch (err) {
+    next(err);
   }
-
-  const tokenHash = hashSessionToken(token);
-  const row = toPlainRow<{
-    session_id: number;
-    expires_at: string;
-    user_id: number;
-    username: string;
-  }>(
-    db
-      .prepare(
-        `SELECT s.id AS session_id, s.expires_at, u.id AS user_id, u.username
-         FROM admin_sessions s
-         JOIN admin_users u ON u.id = s.user_id
-         WHERE s.token_hash = ?`
-      )
-      .get(tokenHash)
-  );
-
-  if (!row) {
-    res.status(401).json({ error: 'Sessão inválida ou expirada.' });
-    return;
-  }
-
-  if (new Date(row.expires_at).getTime() <= Date.now()) {
-    db.prepare('DELETE FROM admin_sessions WHERE id = ?').run(row.session_id);
-    res.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
-    res.status(401).json({ error: 'Sessão expirada. Faça login novamente.' });
-    return;
-  }
-
-  req.adminUser = {
-    id: row.user_id,
-    username: row.username,
-  };
-  next();
 }

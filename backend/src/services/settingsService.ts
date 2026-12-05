@@ -1,4 +1,4 @@
-import { db, toPlainRows } from '../db/database.js';
+import { query } from '../db/database.js';
 import { buildWhatsAppLink, formatBrazilianPhone } from '../utils/whatsapp.js';
 
 export interface SiteConfig {
@@ -24,10 +24,8 @@ export interface SiteConfig {
   }>;
 }
 
-export function getSettingsMap(): Record<string, string> {
-  const rows = toPlainRows<{ key: string; value: string }>(
-    db.prepare('SELECT key, value FROM settings').all()
-  );
+export async function getSettingsMap(): Promise<Record<string, string>> {
+  const rows = await query<{ key: string; value: string }>('SELECT key, value FROM settings');
   const map: Record<string, string> = {};
   for (const row of rows) {
     map[row.key] = row.value;
@@ -35,8 +33,8 @@ export function getSettingsMap(): Record<string, string> {
   return map;
 }
 
-export function getPublicSiteConfig(): SiteConfig {
-  const s = getSettingsMap();
+export async function getPublicSiteConfig(): Promise<SiteConfig> {
+  const s = await getSettingsMap();
   const whatsappNumber = s.whatsapp_number || '74 9 9905-4798';
   const whatsappDefaultMessage =
     s.whatsapp_default_message ||

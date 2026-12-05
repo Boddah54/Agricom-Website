@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
-import { db, toPlainRow } from '../db/database.js';
+import { execute, queryOne } from '../db/database.js';
 import {
   SESSION_COOKIE_NAME,
   createAdminSession,
@@ -40,10 +40,9 @@ router.post('/login', loginLimiter, async (req, res, next) => {
     }
 
     const { username, password } = parsed.data;
-    const user = toPlainRow<{ id: number; username: string; password_hash: string }>(
-      db
-        .prepare('SELECT id, username, password_hash FROM admin_users WHERE username = ?')
-        .get(username)
+    const user = await queryOne<{ id: number; username: string; password_hash: string }>(
+      'SELECT id, username, password_hash FROM admin_users WHERE username = $1',
+      [username]
     );
 
     const hashToCompare = user?.password_hash || DUMMY_PASSWORD_HASH;
@@ -54,7 +53,7 @@ router.post('/login', loginLimiter, async (req, res, next) => {
       return;
     }
 
-    const { token } = createAdminSession(user.id, req);
+    const { token } = await createAdminSession(user.id, req);
     res.cookie(SESSION_COOKIE_NAME, token, getCookieOptions());
     res.json({
       authenticated: true,
@@ -68,13 +67,17 @@ router.post('/login', loginLimiter, async (req, res, next) => {
   }
 });
 
-router.post('/logout', verifySameOrigin, (req, res) => {
-  const token = req.cookies?.[SESSION_COOKIE_NAME];
-  if (typeof token === 'string' && token) {
-    revokeAdminSession(token);
+router.post('/logout', verifySameOrigin, async (req, res, next) => {
+  try {
+    const token = req.cookies?.[SESSION_COOKIE_NAME];
+    if (typeof token === 'string' && token) {
+      await revokeAdminSession(token);
+    }
+    res.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
   }
-  res.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
-  res.json({ ok: true });
 });
 
 router.get('/me', requireAdmin, (req, res) => {
@@ -104,8 +107,9 @@ router.post('/change-password', verifySameOrigin, requireAdmin, async (req, res,
 
     const { currentPassword, newPassword } = parsed.data;
     const adminId = req.adminUser!.id;
-    const user = toPlainRow<{ id: number; password_hash: string }>(
-      db.prepare('SELECT id, password_hash FROM admin_users WHERE id = ?').get(adminId)
+    const user = await queryOne<{ id: number; password_hash: string }>(
+      'SELECT id, password_hash FROM admin_users WHERE id = $1',
+      [adminId]
     );
 
     if (!user) {
@@ -121,20 +125,20 @@ router.post('/change-password', verifySameOrigin, requireAdmin, async (req, res,
 
     const nextHash = await bcrypt.hash(newPassword, 12);
     const now = new Date().toISOString();
-    db.prepare('UPDATE admin_users SET password_hash = ?, updated_at = ? WHERE id = ?').run(
+    await execute('UPDATE admin_users SET password_hash = $1, updated_at = $2 WHERE id = $3', [
       nextHash,
       now,
-      adminId
-    );
+      adminId,
+    ]);
 
     // Revoga todas as outras sessões antigas mantendo apenas a sessão atual
     const currentToken = req.cookies?.[SESSION_COOKIE_NAME];
     if (typeof currentToken === 'string' && currentToken) {
       const currentHash = hashSessionToken(currentToken);
-      db.prepare('DELETE FROM admin_sessions WHERE user_id = ? AND token_hash != ?').run(
+      await execute('DELETE FROM admin_sessions WHERE user_id = $1 AND token_hash != $2', [
         adminId,
-        currentHash
-      );
+        currentHash,
+      ]);
     }
 
     res.json({ ok: true, message: 'Senha alterada com sucesso!' });
