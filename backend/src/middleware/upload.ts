@@ -103,10 +103,11 @@ function makeUploadMiddleware(allowedMimes: Record<string, string>) {
 
 export const uploadSupplierLogo = makeUploadMiddleware(SUPPLIER_MIME_EXT);
 export const uploadPopupImage = makeUploadMiddleware(POPUP_MIME_EXT);
+export const uploadStoreImage = makeUploadMiddleware(POPUP_MIME_EXT);
 
 export async function uploadFileToStorage(
   file: Express.Multer.File,
-  folder: 'suppliers' | 'popups'
+  folder: 'suppliers' | 'popups' | 'stores'
 ): Promise<string> {
   await ensureBucketExists();
   const client = getSupabaseAdmin();

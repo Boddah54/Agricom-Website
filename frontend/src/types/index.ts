@@ -1,5 +1,5 @@
 export interface StoreInfo {
-  id: 'irece' | 'petrolina';
+  id: number | string;
   badge: string;
   name: string;
   address: string;
@@ -7,6 +7,25 @@ export interface StoreInfo {
   coverage: string;
   hours: string;
   mapsQuery: string;
+  whatsappNumber?: string;
+  imageUrl?: string;
+  displayOrder?: number;
+}
+
+export interface AdminStore {
+  id: number;
+  badge: string;
+  name: string;
+  address: string;
+  city_state: string;
+  coverage: string;
+  hours: string;
+  maps_query: string;
+  whatsapp_number: string;
+  image_url: string;
+  display_order: number;
+  created_at?: string;
+  updated_at?: string;
 }
 
 export interface SiteConfig {

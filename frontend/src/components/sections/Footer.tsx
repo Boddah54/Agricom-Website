@@ -23,12 +23,23 @@ export const Footer: React.FC<FooterProps> = ({ siteConfig }) => {
 
           <div className="md:col-span-4 space-y-2 text-[13px] text-[#515154]">
             <p className="font-semibold text-[#1D1D1F] text-[14px] mb-2">Unidades</p>
-            <p>
-              <strong>Matriz Irecê:</strong> Av. Santos Lopes, 883, Centro, Irecê - BA
-            </p>
-            <p>
-              <strong>Filial Petrolina:</strong> Av. da Integração, 10C, Palhinhas, Petrolina - PE
-            </p>
+            {siteConfig ? (
+              siteConfig.stores.map((store) => (
+                <p key={store.id}>
+                  <strong>{store.badge} {store.cityState.split(' - ')[0]}:</strong>{' '}
+                  {store.address}, {store.cityState}
+                </p>
+              ))
+            ) : (
+              <>
+                <p>
+                  <strong>Matriz Irecê:</strong> Av. Santos Lopes, 883, Centro, Irecê - BA
+                </p>
+                <p>
+                  <strong>Filial Petrolina:</strong> Av. da Integração, 10C, Palhinhas, Petrolina - PE
+                </p>
+              </>
+            )}
           </div>
 
           <div className="md:col-span-3 space-y-3">
@@ -75,7 +86,11 @@ export const Footer: React.FC<FooterProps> = ({ siteConfig }) => {
             © {new Date().getFullYear()} Agricom Produtos Agrícolas LTDA. Todos os direitos
             reservados.
           </p>
-          <p>Irecê - BA · Petrolina - PE</p>
+          <p>
+            {siteConfig && siteConfig.stores.length > 0
+              ? siteConfig.stores.map((s) => s.cityState).join(' · ')
+              : 'Irecê - BA · Petrolina - PE'}
+          </p>
         </div>
       </div>
     </footer>

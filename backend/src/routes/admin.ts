@@ -6,6 +6,7 @@ import {
   removeUploadedFile,
   uploadFileToStorage,
   uploadPopupImage,
+  uploadStoreImage,
   uploadSupplierLogo,
 } from '../middleware/upload.js';
 import {
@@ -117,6 +118,19 @@ const popupPayloadSchema = z
     { message: 'Quando a ação for link externo, informe uma URL http:// ou https:// válida.' }
   );
 
+const storePayloadSchema = z.object({
+  badge: z.string().trim().min(2, 'Informe o tipo da unidade (ex.: Matriz, Filial).').max(40).default('Filial'),
+  name: z.string().trim().min(2, 'Nome da unidade é obrigatório.').max(120),
+  address: z.string().trim().min(3, 'Endereço é obrigatório.').max(200),
+  city_state: z.string().trim().min(2, 'Cidade/UF é obrigatório.').max(80),
+  coverage: z.string().trim().max(300).optional().default(''),
+  hours: z.string().trim().max(160).optional().default(''),
+  maps_query: z.string().trim().max(250).optional().default(''),
+  whatsapp_number: z.string().trim().max(40).optional().default(''),
+  display_order: z.coerce.number().int().min(0).max(9999).optional().default(0),
+  remove_image: z.enum(['true', 'false']).optional(),
+});
+
 const settingsSchema = z.object({
   whatsapp_number: z
     .string()
@@ -126,8 +140,8 @@ const settingsSchema = z.object({
   instagram_url: z.string().trim().url('Informe uma URL válida para o Instagram.').max(250),
   instagram_handle: z.string().trim().min(2).max(80),
   commercial_email: z.string().trim().email('E-mail comercial inválido.').max(150),
-  store_hours_irece: z.string().trim().min(3).max(140),
-  store_hours_petrolina: z.string().trim().min(3).max(140),
+  store_hours_irece: z.string().trim().min(3).max(140).optional(),
+  store_hours_petrolina: z.string().trim().min(3).max(140).optional(),
 });
 
 router.get('/overview', async (_req, res, next) => {
@@ -139,6 +153,7 @@ router.get('/overview', async (_req, res, next) => {
       activePopupsRow,
       newContactsRow,
       totalContactsRow,
+      storesRow,
       quotes,
       weatherLastUpdated,
       syncLogs,
@@ -153,6 +168,7 @@ router.get('/overview', async (_req, res, next) => {
         "SELECT COUNT(*) AS c FROM contact_requests WHERE status = 'novo'"
       ),
       queryOne<{ c: string | number }>('SELECT COUNT(*) AS c FROM contact_requests'),
+      queryOne<{ c: string | number }>('SELECT COUNT(*) AS c FROM stores'),
       listMarketQuotes(),
       getWeatherLastUpdated(),
       query('SELECT * FROM sync_logs ORDER BY id DESC LIMIT 12'),
@@ -166,6 +182,7 @@ router.get('/overview', async (_req, res, next) => {
         activePopups: Number(activePopupsRow?.c ?? 0),
         newContacts: Number(newContactsRow?.c ?? 0),
         totalContacts: Number(totalContactsRow?.c ?? 0),
+        stores: Number(storesRow?.c ?? 0),
       },
       timestamps: {
         quotesLastUpdated: quotes.lastUpdated,
@@ -516,6 +533,151 @@ router.delete('/suppliers/:id', async (req, res, next) => {
   }
 });
 
+// Lojas / Unidades (Matriz e Filiais)
+router.get('/stores', async (_req, res, next) => {
+  try {
+    const stores = await query('SELECT * FROM stores ORDER BY display_order ASC, id ASC');
+    res.json({ stores });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/stores', uploadStoreImage.single('image'), async (req, res, next) => {
+  let uploadedImageUrl = '';
+  try {
+    const parsed = storePayloadSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Dados da unidade inválidos.',
+      });
+      return;
+    }
+
+    const d = parsed.data;
+    const now = new Date().toISOString();
+    if (req.file) {
+      uploadedImageUrl = await uploadFileToStorage(req.file, 'stores');
+    }
+
+    const maxOrderRow = await queryOne<{ m: string | number }>(
+      'SELECT COALESCE(MAX(display_order), 0) AS m FROM stores'
+    );
+    const order = d.display_order > 0 ? d.display_order : Number(maxOrderRow?.m ?? 0) + 1;
+
+    const store = await queryOne(
+      `INSERT INTO stores (
+        badge, name, address, city_state, coverage, hours, maps_query, whatsapp_number, image_url, display_order, created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+      RETURNING *`,
+      [
+        d.badge,
+        d.name,
+        d.address,
+        d.city_state,
+        d.coverage,
+        d.hours,
+        d.maps_query,
+        d.whatsapp_number,
+        uploadedImageUrl,
+        order,
+        now,
+        now,
+      ]
+    );
+
+    res.status(201).json({ store });
+  } catch (err) {
+    if (uploadedImageUrl) {
+      await removeUploadedFile(uploadedImageUrl);
+    }
+    next(err);
+  }
+});
+
+router.put('/stores/:id', uploadStoreImage.single('image'), async (req, res, next) => {
+  let newUploadedUrl = '';
+  try {
+    const id = Number(req.params.id);
+    const existing = await queryOne<{ id: number; image_url: string; display_order: number }>(
+      'SELECT * FROM stores WHERE id = $1',
+      [id]
+    );
+    if (!existing) {
+      res.status(404).json({ error: 'Unidade não encontrada.' });
+      return;
+    }
+
+    const parsed = storePayloadSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Dados inválidos.' });
+      return;
+    }
+
+    const d = parsed.data;
+    let imageUrl = existing.image_url;
+    if (req.file) {
+      newUploadedUrl = await uploadFileToStorage(req.file, 'stores');
+      imageUrl = newUploadedUrl;
+    } else if (d.remove_image === 'true') {
+      imageUrl = '';
+    }
+
+    const now = new Date().toISOString();
+    const store = await queryOne(
+      `UPDATE stores
+       SET badge = $1, name = $2, address = $3, city_state = $4, coverage = $5, hours = $6,
+           maps_query = $7, whatsapp_number = $8, image_url = $9, display_order = $10, updated_at = $11
+       WHERE id = $12
+       RETURNING *`,
+      [
+        d.badge,
+        d.name,
+        d.address,
+        d.city_state,
+        d.coverage,
+        d.hours,
+        d.maps_query,
+        d.whatsapp_number,
+        imageUrl,
+        d.display_order || existing.display_order,
+        now,
+        id,
+      ]
+    );
+
+    if ((newUploadedUrl || d.remove_image === 'true') && existing.image_url) {
+      await removeUploadedFile(existing.image_url);
+    }
+
+    res.json({ store });
+  } catch (err) {
+    if (newUploadedUrl) {
+      await removeUploadedFile(newUploadedUrl);
+    }
+    next(err);
+  }
+});
+
+router.delete('/stores/:id', async (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    const existing = await queryOne<{ id: number; image_url: string }>(
+      'SELECT id, image_url FROM stores WHERE id = $1',
+      [id]
+    );
+    if (!existing) {
+      res.status(404).json({ error: 'Unidade não encontrada.' });
+      return;
+    }
+    await removeUploadedFile(existing.image_url);
+    await execute('DELETE FROM stores WHERE id = $1', [id]);
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // Solicitações de Contato
 router.get('/contacts', async (_req, res, next) => {
   try {
@@ -770,6 +932,7 @@ router.put('/settings', async (req, res, next) => {
     const now = new Date().toISOString();
     await withTransaction(async (client) => {
       for (const [key, value] of Object.entries(parsed.data)) {
+        if (value === undefined) continue;
         await client.query(
           `INSERT INTO settings (key, value, updated_at)
            VALUES ($1, $2, $3)

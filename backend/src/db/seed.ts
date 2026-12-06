@@ -833,6 +833,65 @@ export async function seedDatabase(): Promise<void> {
     );
   }
 
+  // 2.5. Lojas / Unidades iniciais (Matriz Irecê e Filial Petrolina)
+  const storesCountRow = await queryOne<{ count: string | number }>(
+    'SELECT COUNT(*) AS count FROM stores'
+  );
+  if (Number(storesCountRow?.count ?? 0) === 0) {
+    const hoursIreceRow = await queryOne<{ value: string }>(
+      "SELECT value FROM settings WHERE key = 'store_hours_irece'"
+    );
+    const hoursPetrolinaRow = await queryOne<{ value: string }>(
+      "SELECT value FROM settings WHERE key = 'store_hours_petrolina'"
+    );
+    const defaultHours = 'Seg a Sex: 07h30 às 17h30 | Sáb: 07h30 às 12h00';
+
+    const initialStores = [
+      {
+        badge: 'Matriz',
+        name: 'Agricom Irecê',
+        address: 'Av. Santos Lopes, 883, Centro',
+        cityState: 'Irecê - BA',
+        coverage: 'Território de Irecê, Lapão, João Dourado, América Dourada e região',
+        hours: hoursIreceRow?.value || defaultHours,
+        mapsQuery: 'Av. Santos Lopes, 883, Centro, Irecê - BA',
+        displayOrder: 1,
+      },
+      {
+        badge: 'Filial',
+        name: 'Agricom Petrolina / Vale do São Francisco',
+        address: 'Av. da Integração, 10C, Palhinhas',
+        cityState: 'Petrolina - PE',
+        coverage: 'Petrolina, Juazeiro, Projeto Senador Nilo Coelho, Maniçoba e Curaçá',
+        hours: hoursPetrolinaRow?.value || defaultHours,
+        mapsQuery: 'Av. da Integração, 10C, Palhinhas, Petrolina - PE',
+        displayOrder: 2,
+      },
+    ];
+
+    await withTransaction(async (client) => {
+      for (const store of initialStores) {
+        await client.query(
+          `INSERT INTO stores (
+            badge, name, address, city_state, coverage, hours, maps_query, whatsapp_number, image_url, display_order, created_at, updated_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, '', '', $8, $9, $10)`,
+          [
+            store.badge,
+            store.name,
+            store.address,
+            store.cityState,
+            store.coverage,
+            store.hours,
+            store.mapsQuery,
+            store.displayOrder,
+            now,
+            now,
+          ]
+        );
+      }
+    });
+  }
+
   // 3. Fornecedores iniciais (15 marcas)
   const supplierCountRow = await queryOne<{ count: string | number }>(
     'SELECT COUNT(*) AS count FROM suppliers'

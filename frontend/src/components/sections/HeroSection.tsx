@@ -97,8 +97,11 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
 
             <div className="mt-9 grid grid-cols-3 gap-4 pt-7 border-t border-black/[0.06] max-w-xl">
               <div>
-                <p className="text-2xl font-bold text-[#1D1D1F]">2 Unidades</p>
-                <p className="text-[13px] text-[#6E6E73]">Irecê (Matriz) e Petrolina</p>
+                <p className="text-2xl font-bold text-[#1D1D1F]">
+                  {siteConfig?.stores?.length || 2}{' '}
+                  {(siteConfig?.stores?.length || 2) === 1 ? 'Unidade' : 'Unidades'}
+                </p>
+                <p className="text-[13px] text-[#6E6E73]">Matriz e filiais</p>
               </div>
               <div>
                 <p className="text-2xl font-bold text-[#1D1D1F]">{suppliersCount || 15}+ Marcas</p>

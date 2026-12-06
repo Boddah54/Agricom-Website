@@ -133,18 +133,31 @@ export const ContactSection: React.FC<ContactSectionProps> = ({ siteConfig }) =>
               )}
 
               <div className="pt-3 border-t border-black/[0.06] space-y-2 text-[13px] text-[#515154]">
-                <div className="flex items-start gap-2.5">
-                  <MapPin className="w-4 h-4 text-[#1B7A43] shrink-0 mt-0.5" />
-                  <span>
-                    <strong>Matriz:</strong> Av. Santos Lopes, 883, Centro, Irecê - BA
-                  </span>
-                </div>
-                <div className="flex items-start gap-2.5">
-                  <MapPin className="w-4 h-4 text-[#1B7A43] shrink-0 mt-0.5" />
-                  <span>
-                    <strong>Filial:</strong> Av. da Integração, 10C, Palhinhas, Petrolina - PE
-                  </span>
-                </div>
+                {siteConfig && siteConfig.stores.length > 0 ? (
+                  siteConfig.stores.map((store) => (
+                    <div key={store.id} className="flex items-start gap-2.5">
+                      <MapPin className="w-4 h-4 text-[#1B7A43] shrink-0 mt-0.5" />
+                      <span>
+                        <strong>{store.badge}:</strong> {store.address}, {store.cityState}
+                      </span>
+                    </div>
+                  ))
+                ) : (
+                  <>
+                    <div className="flex items-start gap-2.5">
+                      <MapPin className="w-4 h-4 text-[#1B7A43] shrink-0 mt-0.5" />
+                      <span>
+                        <strong>Matriz:</strong> Av. Santos Lopes, 883, Centro, Irecê - BA
+                      </span>
+                    </div>
+                    <div className="flex items-start gap-2.5">
+                      <MapPin className="w-4 h-4 text-[#1B7A43] shrink-0 mt-0.5" />
+                      <span>
+                        <strong>Filial:</strong> Av. da Integração, 10C, Palhinhas, Petrolina - PE
+                      </span>
+                    </div>
+                  </>
+                )}
               </div>
             </div>
           </div>

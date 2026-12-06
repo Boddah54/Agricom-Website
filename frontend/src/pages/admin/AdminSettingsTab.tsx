@@ -9,8 +9,6 @@ export const AdminSettingsTab: React.FC = () => {
   const [instagramUrl, setInstagramUrl] = useState('');
   const [instagramHandle, setInstagramHandle] = useState('');
   const [commercialEmail, setCommercialEmail] = useState('');
-  const [storeHoursIrece, setStoreHoursIrece] = useState('');
-  const [storeHoursPetrolina, setStoreHoursPetrolina] = useState('');
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -37,8 +35,6 @@ export const AdminSettingsTab: React.FC = () => {
         setInstagramUrl(s.instagram_url || '');
         setInstagramHandle(s.instagram_handle || '');
         setCommercialEmail(s.commercial_email || '');
-        setStoreHoursIrece(s.store_hours_irece || '');
-        setStoreHoursPetrolina(s.store_hours_petrolina || '');
       })
       .finally(() => setLoading(false));
   }, []);
@@ -57,8 +53,6 @@ export const AdminSettingsTab: React.FC = () => {
           instagram_url: instagramUrl,
           instagram_handle: instagramHandle,
           commercial_email: commercialEmail,
-          store_hours_irece: storeHoursIrece,
-          store_hours_petrolina: storeHoursPetrolina,
         }),
       });
       setFeedback({
@@ -129,8 +123,8 @@ export const AdminSettingsTab: React.FC = () => {
       <div>
         <h3 className="text-lg font-bold text-[#1D1D1F]">Personalização Comercial</h3>
         <p className="text-[13px] text-[#6E6E73]">
-          Defina o WhatsApp comercial ativo, a mensagem padrão do botão flutuante, o link do
-          Instagram e os horários das unidades.
+          Defina o WhatsApp comercial ativo, a mensagem padrão do botão flutuante e o link do
+          Instagram. Os horários de cada loja são editados na aba Lojas / Unidades.
         </p>
       </div>
 
@@ -232,33 +226,6 @@ export const AdminSettingsTab: React.FC = () => {
         </div>
       </div>
 
-      <div className="grid md:grid-cols-2 gap-5">
-        <div>
-          <label className="block text-[13px] font-semibold mb-1.5">
-            Horário Matriz (Irecê - BA)
-          </label>
-          <input
-            type="text"
-            required
-            value={storeHoursIrece}
-            onChange={(e) => setStoreHoursIrece(e.target.value)}
-            className="w-full px-4 py-3 rounded-2xl bg-[#F5F5F7] border border-black/[0.06]"
-          />
-        </div>
-
-        <div>
-          <label className="block text-[13px] font-semibold mb-1.5">
-            Horário Filial (Petrolina - PE)
-          </label>
-          <input
-            type="text"
-            required
-            value={storeHoursPetrolina}
-            onChange={(e) => setStoreHoursPetrolina(e.target.value)}
-            className="w-full px-4 py-3 rounded-2xl bg-[#F5F5F7] border border-black/[0.06]"
-          />
-        </div>
-      </div>
 
       <div className="pt-2 flex flex-wrap items-center justify-between gap-4">
         <div className="inline-flex items-center gap-2 text-[13px] text-[#6E6E73]">

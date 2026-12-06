@@ -7,12 +7,14 @@ import {
   Settings,
   LogOut,
   ExternalLink,
+  Building2,
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { apiFetch, ApiError } from '../../lib/api';
 import { AgricomLogo } from '../../components/AgricomLogo';
 import { AdminMarketWeatherTab } from './AdminMarketWeatherTab';
 import { AdminSuppliersTab } from './AdminSuppliersTab';
+import { AdminStoresTab } from './AdminStoresTab';
 import { AdminContactsTab } from './AdminContactsTab';
 import { AdminPopupsTab } from './AdminPopupsTab';
 import { AdminSettingsTab } from './AdminSettingsTab';
@@ -23,7 +25,7 @@ interface AdminDashboardProps {
   onLogout: () => void;
 }
 
-type AdminTab = 'market_weather' | 'suppliers' | 'contacts' | 'popups' | 'settings';
+type AdminTab = 'market_weather' | 'suppliers' | 'stores' | 'contacts' | 'popups' | 'settings';
 
 interface OverviewResponse {
   counts: {
@@ -32,6 +34,7 @@ interface OverviewResponse {
     activePopups: number;
     newContacts: number;
     totalContacts: number;
+    stores?: number;
   };
   timestamps: {
     quotesLastUpdated: string | null;
@@ -76,6 +79,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout }
       label: 'Fornecedores',
       icon: Package,
       badge: overview?.counts.suppliers,
+    },
+    {
+      id: 'stores',
+      label: 'Lojas / Unidades',
+      icon: Building2,
+      badge: overview?.counts.stores,
     },
     {
       id: 'contacts',
@@ -199,6 +208,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout }
             />
           )}
           {activeTab === 'suppliers' && <AdminSuppliersTab onUpdated={loadOverview} />}
+          {activeTab === 'stores' && <AdminStoresTab onUpdated={loadOverview} />}
           {activeTab === 'contacts' && <AdminContactsTab onUpdated={loadOverview} />}
           {activeTab === 'popups' && <AdminPopupsTab onUpdated={loadOverview} />}
           {activeTab === 'settings' && <AdminSettingsTab />}

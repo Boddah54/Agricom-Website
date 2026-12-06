@@ -112,6 +112,22 @@ export const SCHEMA_SQL = `
     updated_at TEXT NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS stores (
+    id SERIAL PRIMARY KEY,
+    badge TEXT NOT NULL DEFAULT 'Filial',
+    name TEXT NOT NULL,
+    address TEXT NOT NULL,
+    city_state TEXT NOT NULL,
+    coverage TEXT NOT NULL DEFAULT '',
+    hours TEXT NOT NULL DEFAULT '',
+    maps_query TEXT NOT NULL DEFAULT '',
+    whatsapp_number TEXT NOT NULL DEFAULT '',
+    image_url TEXT NOT NULL DEFAULT '',
+    display_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
   CREATE TABLE IF NOT EXISTS suppliers (
     id SERIAL PRIMARY KEY,
     name TEXT NOT NULL,
