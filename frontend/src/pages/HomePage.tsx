@@ -89,27 +89,50 @@ export const HomePage: React.FC = () => {
   }, [loadPublicData]);
 
   useEffect(() => {
-    const observer = new IntersectionObserver(
-      (entries) => {
-        const visible = entries
-          .filter((entry) => entry.isIntersecting)
-          .sort((a, b) => b.intersectionRatio - a.intersectionRatio);
-        if (visible[0]?.target.id) {
-          setActiveSection(visible[0].target.id);
+    let rafId = 0;
+
+    const updateActiveSection = () => {
+      rafId = 0;
+      const scrollBottom = window.innerHeight + window.scrollY;
+      const docHeight = document.documentElement.scrollHeight;
+
+      if (docHeight - scrollBottom <= 24) {
+        const lastItem = NAV_ITEMS[NAV_ITEMS.length - 1];
+        if (lastItem) {
+          setActiveSection(lastItem.id);
+          return;
         }
-      },
-      {
-        rootMargin: '-25% 0px -55% 0px',
-        threshold: [0.1, 0.25, 0.5],
       }
-    );
 
-    for (const item of NAV_ITEMS) {
-      const el = document.getElementById(item.id);
-      if (el) observer.observe(el);
-    }
+      // Linha de referência logo abaixo da navbar fixa (64px)
+      const referenceTop = Math.min(160, Math.round(window.innerHeight * 0.28));
+      let currentId = NAV_ITEMS[0]?.id || 'inicio';
 
-    return () => observer.disconnect();
+      for (const item of NAV_ITEMS) {
+        const el = document.getElementById(item.id);
+        if (!el) continue;
+        if (el.getBoundingClientRect().top <= referenceTop) {
+          currentId = item.id;
+        }
+      }
+
+      setActiveSection(currentId);
+    };
+
+    const handleScrollOrResize = () => {
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(updateActiveSection);
+    };
+
+    updateActiveSection();
+    window.addEventListener('scroll', handleScrollOrResize, { passive: true });
+    window.addEventListener('resize', handleScrollOrResize, { passive: true });
+
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      window.removeEventListener('scroll', handleScrollOrResize);
+      window.removeEventListener('resize', handleScrollOrResize);
+    };
   }, []);
 
   return (
